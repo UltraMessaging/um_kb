@@ -16,7 +16,9 @@ if egrep "<!-- mdtoc-start -->" $FILE >/dev/null; then :
 fi
 
 cat >"html/$F.html" <<__HEADER__
-<html><head><title>$TITLE</title>
+<html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>$TITLE</title>
+<link rel="stylesheet" href="kb.css"/>
 </head>
 <body bgcolor="#ffffff">
 <a href="https://informatica.com"><img src="../infa_logo.png" width="200" height="69" alt="Informatica"/></a>
