@@ -1,0 +1,440 @@
+<html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Native Callback Receivers</title>
+<link rel="stylesheet" href="kb.css"/>
+</head>
+<body bgcolor="#ffffff">
+<a href="https://informatica.com"><img src="../infa_logo.png" width="200" height="69" alt="Informatica"/></a>
+<br/>
+<p><b>Ultra Messaging Knowledge Base</b></p>
+<hr>
+<p><a id="native-callback-receivers"></a></p>
+<h1>Native Callback Receivers</h1>
+<p>Java native callback receivers for bypassing JVM safepoints on the message-delivery path.</p>
+<!-- mdtoc-start -->
+<p>• <a href="#native-callback-receivers">Native Callback Receivers</a><br />
+    • <a href="#overview">Overview</a><br />
+    • <a href="#when-to-use">When to Use</a><br />
+    • <a href="#prerequisites">Prerequisites</a><br />
+    • <a href="#example-1-standard-native-callback-receiver">Example 1: Standard Native Callback Receiver</a><br />
+        • <a href="#how-it-works">How it works</a><br />
+        • <a href="#java-nativecbjava">Java: <code>NativeCB.java</code></a><br />
+        • <a href="#c-nativecbc">C: <code>nativecb.c</code></a><br />
+    • <a href="#example-2-xsp--native-callback-receiver">Example 2: XSP + Native Callback Receiver</a><br />
+        • <a href="#how-xsp-changes-the-picture">How XSP changes the picture</a><br />
+        • <a href="#java-nativecbxspjava">Java: <code>NativeCBXSP.java</code></a><br />
+        • <a href="#c-nativecbxspc">C: <code>nativecbxsp.c</code></a><br />
+    • <a href="#building">Building</a><br />
+    • <a href="#running">Running</a><br />
+    • <a href="#key-points">Key Points</a><br />
+    • <a href="#related">Related</a></p>
+<!-- TOC created by './mdtoc.pl kb/native-callback-receivers.md' (see https://github.com/fordsfords/mdtoc) -->
+<!-- mdtoc-end -->
+<p><a id="overview"></a></p>
+<h2>Overview</h2>
+<p>Starting with UM 6.17.3, Java applications can register a C function
+pointer as the receive callback for an <code>LBMReceiver</code>, bypassing the
+JNI upcall into Java on the message-delivery path.  Because the C
+callback runs on a pthread that the JVM does not manage, JVM safepoints
+(garbage collection, JIT deoptimization, biased-lock revocation) cannot
+stall message delivery.</p>
+<p>This article provides two runnable examples:</p>
+<ol>
+<li><strong>Standard receiver</strong> — a plain <code>LBMReceiver</code> with a native callback.</li>
+<li><strong>XSP receiver</strong> — the same native callback, but with transport
+sessions mapped to XSP threads via a round-robin
+<code>LBMTransportMappingCallback</code>.</li>
+</ol>
+<p>For the full feature description, see the
+<a href="https://ultramessaging.github.io/currdoc/doc/Design/applicationdesignprinciples.html#nativecallbackreceivers">Native Callback Receivers (Java)</a>
+section in the Concepts Guide.</p>
+<blockquote>
+<p><strong>Note:</strong> Wildcard receiver and Hot-Failover receiver examples are not
+yet included.  The API supports all three receiver types; see the
+Concepts Guide for the constructor signatures.</p>
+</blockquote>
+<p><a id="when-to-use"></a></p>
+<h2>When to Use</h2>
+<p>Adopt native callbacks only after profiling shows that JVM safepoint
+stalls on the UM context thread cause packet loss or latency jitter.
+For most applications, the standard Java <code>onReceive</code> callback is
+sufficient and simpler to maintain.</p>
+<p>The canonical symptom: a high-rate Java receiver drops packets during
+GC or JIT deoptimization events, visible as gaps in sequence numbers
+or <code>onload_stackdump</code> showing queue overflow during safepoint windows.</p>
+<p><a id="prerequisites"></a></p>
+<h2>Prerequisites</h2>
+<ul>
+<li><strong>UM 6.17.3 or later</strong> (the <code>NativeLBMReceiverCallback</code> class is not
+present in earlier releases).</li>
+<li><strong>JDK 11 or later</strong> with JNI headers (<code>$JAVA_HOME/include/</code>).</li>
+<li><strong>GCC</strong> (Linux) or a C compiler that can produce a shared library.</li>
+<li><strong>UM installation</strong> with the C headers (<code>$LBM/include/lbm/lbm.h</code>)
+and the UM Java JAR (<code>UMS_6.17.3.jar</code> or equivalent).</li>
+</ul>
+<p><a id="example-1-standard-native-callback-receiver"></a></p>
+<h2>Example 1: Standard Native Callback Receiver</h2>
+<p><a id="how-it-works"></a></p>
+<h3>How it works</h3>
+<p>The Java side loads a native library (<code>libnativecb.so</code>), obtains the
+address of a C callback function, wraps it in a
+<code>NativeLBMReceiverCallback</code>, and passes it to the <code>LBMReceiver</code>
+constructor.  UM's context thread then calls the C function directly
+for every message — no JNI upcall into Java occurs on the hot path.</p>
+<p><a id="java-nativecbjava"></a></p>
+<h3>Java: <code>NativeCB.java</code></h3>
+<pre><code class="language-java">import com.latencybusters.lbm.LBM;
+import com.latencybusters.lbm.LBMContext;
+import com.latencybusters.lbm.LBMContextAttributes;
+import com.latencybusters.lbm.LBMReceiver;
+import com.latencybusters.lbm.LBMTopic;
+import com.latencybusters.lbm.NativeLBMReceiverCallback;
+
+public class NativeCB {
+
+    // Load the shared library containing the C callback.
+    static { System.loadLibrary(&quot;nativecb&quot;); }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length &lt; 1) {
+            System.err.println(&quot;usage: NativeCB &lt;topic&gt; [runSeconds]&quot;);
+            System.exit(2);
+        }
+        String topic = args[0];
+        long runSeconds = args.length &gt; 1 ? Long.parseLong(args[1]) : 30;
+
+        new LBM().setLogger(
+            (level, message) -&gt; System.err.println(&quot;[LBM] &quot; + message));
+        LBMContext ctx = new LBMContext(new LBMContextAttributes());
+
+        // Get the C function pointer from the native library.
+        long fnPtr = nativeCallbackFn();
+
+        // Create the receiver with a native callback.
+        // The second argument (clientData) is passed as the third
+        // argument to the C callback.  Here we pass 0 (NULL) for
+        // simplicity; a real application would pass a pointer to
+        // a C struct holding per-receiver state.
+        NativeLBMReceiverCallback nativeCb =
+                new NativeLBMReceiverCallback(fnPtr, 0);
+        LBMTopic tp = ctx.lookupTopic(topic);
+        LBMReceiver rcv = new LBMReceiver(ctx, tp, nativeCb);
+
+        System.out.printf(&quot;Receiver created on topic '%s'%n&quot;, topic);
+        System.out.println(
+            &quot;Callback runs on UM context thread; NO JVM upcall.&quot;);
+
+        try {
+            Thread.sleep(runSeconds * 1000);
+        } finally {
+            rcv.close();
+            ctx.close();
+        }
+    }
+
+    // Returns the address of the C receive callback function.
+    private static native long nativeCallbackFn();
+}
+</code></pre>
+<p><a id="c-nativecbc"></a></p>
+<h3>C: <code>nativecb.c</code></h3>
+<pre><code class="language-c">#include &lt;jni.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;lbm/lbm.h&gt;
+
+/* The receive callback — called by UM's context thread, NOT by the JVM. */
+int rcv_handle_msg(lbm_rcv_t *rcv, lbm_msg_t *msg, void *clientd)
+{
+    switch (msg-&gt;type) {
+    case LBM_MSG_DATA:
+        printf(&quot;[%s][%s][%u], %lu bytes\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source,
+               msg-&gt;sequence_number, (unsigned long)msg-&gt;len);
+        break;
+    case LBM_MSG_BOS:
+        printf(&quot;[%s][%s], Beginning of Transport Session\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source);
+        break;
+    case LBM_MSG_EOS:
+        printf(&quot;[%s][%s], End of Transport Session\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source);
+        break;
+    case LBM_MSG_UNRECOVERABLE_LOSS:
+        printf(&quot;[%s][%s][%u], LOST\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source, msg-&gt;sequence_number);
+        break;
+    default:
+        printf(&quot;[%s][%s], event type %d\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source, msg-&gt;type);
+        break;
+    }
+    return 0;
+}
+
+/*
+ * JNI entry point: returns the address of rcv_handle_msg so the
+ * Java side can pass it to NativeLBMReceiverCallback.
+ */
+JNIEXPORT jlong JNICALL
+Java_NativeCB_nativeCallbackFn(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)&amp;rcv_handle_msg;
+}
+</code></pre>
+<p><a id="example-2-xsp--native-callback-receiver"></a></p>
+<h2>Example 2: XSP + Native Callback Receiver</h2>
+<p><a id="how-xsp-changes-the-picture"></a></p>
+<h3>How XSP changes the picture</h3>
+<p>This example adds XSP (Transport Services Provider) to the native
+callback pattern.  A <code>LBMTransportMappingCallback</code> distributes incoming
+transport sessions across a pool of XSP threads in round-robin order.
+The native C callback fires on the XSP thread assigned to each
+transport session, not on the context thread.</p>
+<p>The C callback itself is identical to Example 1 — the XSP thread
+reassignment is transparent to it.</p>
+<blockquote>
+<p><strong>Thread safety:</strong> If multiple XSPs are in use, the same callback
+may fire concurrently from different XSP threads.  The callback and
+any data structures it writes to must be thread-safe.</p>
+</blockquote>
+<p><a id="java-nativecbxspjava"></a></p>
+<h3>Java: <code>NativeCBXSP.java</code></h3>
+<pre><code class="language-java">import com.latencybusters.lbm.*;
+
+public class NativeCBXSP {
+
+    static { System.loadLibrary(&quot;nativecbxsp&quot;); }
+
+    private LBMRoundRobinXSPMappingHandler rrHelper = null;
+    private LBMContext ctx = null;
+    private static final int NUM_XSPS = 3;
+    private LBMObjectRecycler objRec = new LBMObjectRecycler();
+
+    public static void main(String[] args) throws Exception {
+        new NativeCBXSP(args);
+    }
+
+    private NativeCBXSP(String[] args) throws Exception {
+        if (args.length &lt; 1) {
+            System.err.println(&quot;usage: NativeCBXSP &lt;topic&gt; [runSeconds]&quot;);
+            System.exit(2);
+        }
+        String topic = args[0];
+        long runSeconds = args.length &gt; 1 ? Long.parseLong(args[1]) : 30;
+
+        new LBM().setLogger(
+            (level, message) -&gt; System.err.println(&quot;[LBM] &quot; + message));
+
+        // Create context with round-robin XSP transport mapping.
+        LBMContextAttributes ctx_attr = new LBMContextAttributes();
+        ctx_attr.setObjectRecycler(objRec, null);
+
+        rrHelper = new LBMRoundRobinXSPMappingHandler();
+        ctx_attr.setTransportMappingCallback(rrHelper, null);
+
+        ctx = new LBMContext(ctx_attr);
+        rrHelper.preallocateXSPs();
+
+        // Create the receiver with a native callback (same as Example 1).
+        long fnPtr = nativeCallbackFn();
+        NativeLBMReceiverCallback nativeCb =
+                new NativeLBMReceiverCallback(fnPtr, 0);
+        LBMTopic tp = ctx.lookupTopic(topic);
+        LBMReceiver rcv = new LBMReceiver(ctx, tp, nativeCb);
+
+        System.out.printf(&quot;XSP receiver created on topic '%s'%n&quot;, topic);
+        System.out.println(
+            &quot;Callback runs on XSP thread; NO JVM upcall.&quot;);
+
+        try {
+            Thread.sleep(runSeconds * 1000);
+        } finally {
+            rcv.close();
+            ctx.close();
+        }
+    }
+
+    // --- XSP round-robin mapping ---
+
+    class LBMRoundRobinXSPMappingHandler
+            implements LBMTransportMappingCallback {
+        int counter = 0;
+        LBMRoundRobinXSPEntry[] entries =
+                new LBMRoundRobinXSPEntry[NUM_XSPS];
+
+        LBMRoundRobinXSPMappingHandler() {
+            for (int i = 0; i &lt; NUM_XSPS; i++)
+                entries[i] = new LBMRoundRobinXSPEntry(i);
+        }
+
+        void preallocateXSPs() throws LBMException {
+            for (int i = 0; i &lt; NUM_XSPS; i++) {
+                LBMXSPAttributes xattr = new LBMXSPAttributes();
+                LBMContextAttributes cattr = new LBMContextAttributes();
+                entries[i].xsp = new LBMXSP(ctx, cattr, xattr);
+            }
+        }
+
+        public LBMXSP onTransportMapping(
+                LBMContext context,
+                LBMNewTransportInfo info,
+                Object cbArg) {
+            System.out.println(&quot;NEW TRANSPORT: &quot; + info.getSourceString()
+                + &quot; -&gt; XSP[&quot; + counter + &quot;]&quot;);
+            LBMXSP xsp = entries[counter].xsp;
+            counter = (counter + 1) % NUM_XSPS;
+            return xsp;
+        }
+    }
+
+    static class LBMRoundRobinXSPEntry {
+        int index;
+        LBMXSP xsp;
+        LBMRoundRobinXSPEntry(int i) { index = i; xsp = null; }
+    }
+
+    private static native long nativeCallbackFn();
+}
+</code></pre>
+<p><a id="c-nativecbxspc"></a></p>
+<h3>C: <code>nativecbxsp.c</code></h3>
+<p>The C callback is identical to <code>nativecb.c</code> — the only difference is
+the JNI function name (<code>Java_NativeCBXSP_nativeCallbackFn</code> instead of
+<code>Java_NativeCB_nativeCallbackFn</code>):</p>
+<pre><code class="language-c">#include &lt;jni.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;lbm/lbm.h&gt;
+
+int rcv_handle_msg(lbm_rcv_t *rcv, lbm_msg_t *msg, void *clientd)
+{
+    /* Identical to nativecb.c — see Example 1. */
+    switch (msg-&gt;type) {
+    case LBM_MSG_DATA:
+        printf(&quot;[%s][%s][%u], %lu bytes\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source,
+               msg-&gt;sequence_number, (unsigned long)msg-&gt;len);
+        break;
+    case LBM_MSG_BOS:
+        printf(&quot;[%s][%s], Beginning of Transport Session\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source);
+        break;
+    case LBM_MSG_EOS:
+        printf(&quot;[%s][%s], End of Transport Session\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_NativeCBXSP_nativeCallbackFn(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)&amp;rcv_handle_msg;
+}
+</code></pre>
+<p><a id="building"></a></p>
+<h2>Building</h2>
+<p>Set environment variables for your UM installation (adjust paths as
+needed):</p>
+<pre><code class="language-bash"># Point to your UM installation.
+export LBM=/path/to/UMQ_6.17.3/Linux-glibc-2.17-x86_64
+export LBMJ=/path/to/UMQ_6.17.3/java
+export JAVA_HOME=/path/to/jdk-11   # JDK 11 or later
+
+# Set library and classpath.
+export LD_LIBRARY_PATH=&quot;$LBM/lib:.:$LD_LIBRARY_PATH&quot;
+export CLASSPATH=&quot;$LBMJ/UMS_6.17.3.jar:.&quot;
+</code></pre>
+<p>Build the native libraries and Java classes:</p>
+<pre><code class="language-bash"># Example 1: standard receiver
+gcc -shared -fPIC -pthread -Wall -std=gnu99 \
+    -I$JAVA_HOME/include -I$JAVA_HOME/include/linux \
+    -I$LBM/include -I$LBM/include/lbm \
+    -L$LBM/lib nativecb.c -llbm -lm -o libnativecb.so
+
+javac -classpath $CLASSPATH NativeCB.java
+
+# Example 2: XSP receiver
+gcc -shared -fPIC -pthread -Wall -std=gnu99 \
+    -I$JAVA_HOME/include -I$JAVA_HOME/include/linux \
+    -I$LBM/include -I$LBM/include/lbm \
+    -L$LBM/lib nativecbxsp.c -llbm -lm -o libnativecbxsp.so
+
+javac -classpath $CLASSPATH NativeCBXSP.java
+</code></pre>
+<p><a id="running"></a></p>
+<h2>Running</h2>
+<p>Start a publisher on the topic (e.g., <code>lbmsrc</code>), then run the
+receiver:</p>
+<pre><code class="language-bash"># Set UM license.
+export LBM_LICENSE_INFO=&quot;Product=LBM,UME,UMQ,UMDRO:Organization=...&quot;
+
+# Example 1: standard native callback receiver (30 seconds).
+java -Djava.library.path=.:$LBM/lib \
+     -classpath $CLASSPATH NativeCB mytopic 30
+
+# Example 2: XSP native callback receiver (30 seconds).
+java -Djava.library.path=.:$LBM/lib \
+     -classpath $CLASSPATH NativeCBXSP mytopic 30
+</code></pre>
+<p>Expected output (Example 1):</p>
+<pre><code>Receiver created on topic 'mytopic'
+Callback runs on UM context thread; NO JVM upcall.
+[mytopic][LBTRM:10.29.3.42:14400:...][0], 25 bytes
+[mytopic][LBTRM:10.29.3.42:14400:...][1], 25 bytes
+...
+</code></pre>
+<p>Expected output (Example 2 — note XSP transport mapping):</p>
+<pre><code>XSP receiver created on topic 'mytopic'
+Callback runs on XSP thread; NO JVM upcall.
+NEW TRANSPORT: LBTRM:10.29.3.42:14400:... -&gt; XSP[0]
+[mytopic][LBTRM:10.29.3.42:14400:...][0], 25 bytes
+...
+</code></pre>
+<p><a id="key-points"></a></p>
+<h2>Key Points</h2>
+<ul>
+<li><p><strong>No JVM dependency on the hot path.</strong> The C callback runs on a
+pthread (context thread or XSP thread) that the JVM does not manage.
+JVM safepoints cannot stall it.</p>
+</li>
+<li><p><strong>clientData for application state.</strong> The <code>NativeLBMReceiverCallback</code>
+constructor takes a <code>clientData</code> long. In a production application,
+use this to pass a pointer to a C struct holding per-receiver state
+(counters, ring-buffer handles, etc.).  See the Concepts Guide for
+the pattern.</p>
+</li>
+<li><p><strong>No event-queue variant.</strong> There is no <code>LBMEventQueue</code> overload for
+native callbacks — an event queue is dispatched by a Java thread,
+which would re-introduce safepoint exposure.</p>
+</li>
+<li><p><strong>Thread safety with XSP.</strong> When multiple XSPs are in use, the
+callback can fire concurrently from different threads.  Shared data
+structures must be protected (e.g., MPSC ring buffer).</p>
+</li>
+<li><p><strong>Lifecycle.</strong> Java still owns receiver creation, deletion,
+statistics, and attribute get/set.  Calling <code>rcv.close()</code> tears down
+the receiver the same way as a Java-callback receiver.</p>
+</li>
+</ul>
+<p><a id="related"></a></p>
+<h2>Related</h2>
+<ul>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/Design/applicationdesignprinciples.html#nativecallbackreceivers">Native Callback Receivers (Java)</a>
+— Concepts Guide section with the full feature description,
+constructor signatures, and callback rules.</li>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/JavaAPI/classcom_1_1latencybusters_1_1lbm_1_1NativeLBMReceiverCallback.html">NativeLBMReceiverCallback API reference</a></li>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/Design/applicationdesignprinciples.html#xspthreadingconsiderations">XSP Threading Considerations</a></li>
+</ul>
+<hr />
+<br/>
+<br/>
+© 2026 Informatica. All Rights Reserved
+<hr>
+<p>KB <a href="home.html">Home</a> | <a href="index.html">Index</a></p>
+<p>UM <a href="https://ultramessaging.github.io/">Home</a></p>
+<p>See <a href="https://ultramessaging.github.io/#notices">Notices</a> for important information.
+</body></html>
