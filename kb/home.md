@@ -19,7 +19,11 @@ If you don't find what you're looking for here, try there.
 
 [Current UM documentation](https://ultramessaging.github.io/currdoc/) - official documentation.
 
+[All articles](index.html) - the complete list of KB articles.
+
 Here are a few recently added articles:
+
+* [[Native Callback Receivers]] - Bypass JVM safepoints on the Java receive path using native C callbacks.
 
 * [[Two Store Hosts]] - Run Stores on two servers instead of three.
 
