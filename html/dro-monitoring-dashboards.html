@@ -1,0 +1,245 @@
+<html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>DRO Monitoring Dashboards</title>
+<link rel="stylesheet" href="kb.css"/>
+</head>
+<body bgcolor="#ffffff">
+<a href="https://informatica.com"><img src="../infa_logo.png" width="200" height="69" alt="Informatica"/></a>
+<br/>
+<p><b>Ultra Messaging Knowledge Base</b></p>
+<hr>
+<p><a id="dro-monitoring-dashboards"></a></p>
+<h1>DRO Monitoring Dashboards</h1>
+<p>Organizing DRO daemon statistics into dashboards for health monitoring, with alerting guidance.</p>
+<!-- mdtoc-start -->
+<p>• <a href="#dro-monitoring-dashboards">DRO Monitoring Dashboards</a><br />
+    • <a href="#introduction">Introduction</a><br />
+    • <a href="#dashboard-1--topology-and-connectivity">Dashboard 1 — Topology and Connectivity</a><br />
+        • <a href="#recalculation-monitoring">Recalculation Monitoring</a><br />
+    • <a href="#dashboard-2--memory-health">Dashboard 2 — Memory Health</a><br />
+    • <a href="#dashboard-3--transport-loss-and-recovery">Dashboard 3 — Transport Loss and Recovery</a><br />
+    • <a href="#dashboard-4--queue-and-backpressure">Dashboard 4 — Queue and Backpressure</a><br />
+    • <a href="#dashboard-5--proxy-source-and-receiver-inventory">Dashboard 5 — Proxy Source and Receiver Inventory</a><br />
+    • <a href="#gauge-vs-counter-reference">Gauge vs Counter Reference</a><br />
+    • <a href="#additional-recommended-metrics">Additional Recommended Metrics</a><br />
+        • <a href="#priority-1--high-impact">Priority 1 — High Impact</a><br />
+        • <a href="#priority-2--recommended">Priority 2 — Recommended</a><br />
+    • <a href="#references">References</a></p>
+<!-- TOC created by './mdtoc.pl kb/dro-monitoring-dashboards.md' (see https://github.com/fordsfords/mdtoc) -->
+<!-- mdtoc-end -->
+<p><a id="introduction"></a></p>
+<h2>Introduction</h2>
+<p>It is
+<a href="https://ultramessaging.github.io/currdoc/doc/Gateway/html1/index.html#dromonitoring">important to the health and stability of a UM network to monitor the operation of DROs</a>.
+This article organizes the DRO daemon statistics into five dashboards
+with concrete alerting guidance.</p>
+<p>The DRO publishes two categories of monitoring data:</p>
+<ul>
+<li><p><strong>UM library statistics</strong> (context, transport, event queue) — these follow the
+same guidance as application-level library stats.
+See <a href="monitoring-notes.html">Monitoring Notes</a> for details.</p>
+</li>
+<li><p><strong>Daemon statistics</strong> — information specific to the DRO:
+topology, memory, portal forwarding, proxy sources and receivers.
+These are a superset of the information presented on the
+<a href="https://ultramessaging.github.io/currdoc/doc/Gateway/html1/index.html#umrouterwebmonitor">DRO Web Monitor</a>.
+The protobuf message definitions in <code>dro_mon.proto</code> are the definitive
+field reference for daemon stats.</p>
+</li>
+</ul>
+<p>The daemon stats are enabled by setting <code>&lt;format-module module=&quot;pb&quot;/&gt;</code> in the
+DRO's <code>&lt;monitor&gt;</code> configuration element.
+See <a href="https://ultramessaging.github.io/currdoc/doc/Gateway/html1/index.html#dromonitoring">DRO Monitoring</a>
+for setup details and the
+<a href="https://ultramessaging.github.io/currdoc/doc/example/lbmmon.c">lbmmon.c</a>
+example for a collector.</p>
+<p>This article focuses on daemon stats.
+The examples use Prometheus/PromQL conventions, but the
+dashboard structure and alerting guidance apply regardless of
+your monitoring stack.</p>
+<p><strong>Important:</strong> Retain all raw stats unfiltered.
+Metrics that look uninteresting during normal operation can be
+critical during triage.
+DRO logs, application logs, OS stats, and UM library stats
+may all be needed together to diagnose a particular issue.
+Dashboards are for visualization and alerting — they should not
+drive decisions about what to collect.</p>
+<p><strong>Topology note:</strong> The recommendations below do not assume a specific
+DRO topology.
+If your deployment does not use peer portals
+(for example, if DROs are bridged via shared TRDs with unicast UDP
+transports rather than dedicated peer links), then peer-portal-specific
+metrics (unicast queue stats, peer RTT, peer batching) will not
+populate.
+Those panels can be omitted or left empty.</p>
+<p><a id="dashboard-1--topology-and-connectivity"></a></p>
+<h2>Dashboard 1 — Topology and Connectivity</h2>
+<p>At-a-glance view of the DRO network's structural health.
+Changes here typically precede forwarding problems elsewhere.</p>
+<table><thead><tr><th>Metric</th><th>Type</th><th>Normal State</th><th>Alert Condition</th></tr></thead><tbody><tr><td>gatewayCount</td><td>Gauge</td><td>Stable count matching deployment</td><td>Change = DRO joined or left the network</td></tr><tr><td>trdCount</td><td>Gauge</td><td>Stable count matching deployment</td><td>Change = TRD discovered or lost</td></tr><tr><td>graphVersion</td><td>Counter</td><td>Slow increments</td><td>Rapid increments = topology instability (flapping)</td></tr><tr><td>topologySignature</td><td>Gauge (identity)</td><td>Identical across all DROs</td><td>Mismatch between DROs = routing inconsistency</td></tr><tr><td>lastActivitySec / lastActivityUsec</td><td>Gauge</td><td>Low (seconds since last peer activity)</td><td>Growing stale (&gt; 2x keepalive interval) = peer unreachable</td></tr></tbody></table><p><strong>Note on topologySignature:</strong>
+This is an opaque identifier (a hash), not a measurement.
+The numeric value is meaningless to graph — do not apply <code>rate()</code> or
+<code>avg_over_time()</code>.
+The only useful operations are cross-DRO comparison (all DROs should
+report the same value) and change detection
+(<code>changes(topologySignature[5m])</code>).
+If your monitoring stack supports it, consider exposing the signature as
+a label on an info metric rather than as a numeric gauge.</p>
+<p><a id="recalculation-monitoring"></a></p>
+<h3>Recalculation Monitoring</h3>
+<p>The recalc metrics carry two independent signals:
+<strong>how long</strong> each recalculation takes (cost) and
+<strong>how often</strong> recalculations occur (stability).
+A duration gauge alone cannot tell you whether recalcs are firing
+constantly.</p>
+<p><strong>Three recalc durations</strong> exist in <code>dro_mon.proto</code> at two scopes:</p>
+<table><thead><tr><th>#</th><th>Protobuf path</th><th>Scope</th><th>What it measures</th></tr></thead><tbody><tr><td>1</td><td><code>Stats.Local.recalc_duration_{sec,usec}</code></td><td>Global (whole DRO)</td><td>Route/topology graph recalculation</td></tr><tr><td>2</td><td><code>Stats.Portal.recalc_duration_{sec,usec}</code></td><td>Per-portal</td><td>Interest recalculation for this portal</td></tr><tr><td>3</td><td><code>Stats.Portal.proxy_rec_recalc_duration_{sec,usec}</code></td><td>Per-portal</td><td>Proxy receiver create/maintain/destroy for this portal</td></tr></tbody></table><p>The global route recalc (#1) is the most important for frequency
+detection — it fires on every topology recalculation, not just
+per-portal interest changes.</p>
+<p><strong>Units and composition:</strong>
+Each recalc duration is a two-field pair (<code>_sec</code> + <code>_usec</code>),
+like C's <code>struct timeval</code>.
+The <code>_usec</code> field is the sub-second fractional part,
+not the total duration in microseconds.
+Example: <code>recalc_duration_sec = 2</code>, <code>recalc_duration_usec = 300000</code>
+means 2.3 seconds total.
+If your exporter only exports the <code>_usec</code> component, the value wraps
+at 1,000,000 and any recalc longer than 1 second will appear
+misleadingly small.
+Combine both: <code>recalc_duration_sec * 1000000 + recalc_duration_usec</code>.</p>
+<p><strong>Per-portal scope:</strong>
+Recalcs #2 and #3 are per-portal.
+If your exporter does not carry a portal label, you are seeing
+one portal's value.
+Per-portal labels are especially valuable here — they tell you
+<em>which</em> portal is recalculating.</p>
+<p><strong>Deriving recalc frequency:</strong>
+The DRO daemon stats do not expose a dedicated recalc counter.
+Two proxies:</p>
+<table><thead><tr><th>Derived Metric</th><th>Query</th><th>What it tells you</th></tr></thead><tbody><tr><td>Topology recalc rate</td><td><code>rate(graphVersion[5m])</code></td><td>How often recalcs change the graph. Misses recalcs that converge to the same result.</td></tr><tr><td>Recalc event rate</td><td><code>changes(recalcDurationUsec[5m])</code></td><td>How many times the duration gauge updated — a proxy for total recalc events. Undercounts consecutive recalcs with identical duration.</td></tr></tbody></table><p>Alert on sustained high values in either: a DRO that is constantly
+recalculating is spending CPU on topology churn instead of forwarding
+data.</p>
+<p><a id="dashboard-2--memory-health"></a></p>
+<h2>Dashboard 2 — Memory Health</h2>
+<p>Trend analysis to detect memory leaks or unbounded growth.
+Memory trend alerting is especially important for long-running DROs.</p>
+<p><strong>Note on glibc:</strong>
+The six mallocInfo fields come from glibc's <code>mallinfo()</code> / <code>mallinfo2()</code>
+call.
+If the DRO is linked against jemalloc (or another allocator), these
+fields may report zeros or reflect a compatibility shim that is not
+meaningful.
+These metrics assume a standard glibc-linked UM build.</p>
+<table><thead><tr><th>Metric</th><th>Type</th><th>Normal State</th><th>Alert Condition</th></tr></thead><tbody><tr><td>arena</td><td>Gauge</td><td>Stable or bounded growth</td><td>Monotonic growth over hours/days = investigate</td></tr><tr><td>uordblks</td><td>Gauge</td><td>Stable</td><td>Monotonic growth = allocated memory not being freed</td></tr><tr><td>fordblks</td><td>Gauge</td><td>Non-zero</td><td>Approaching 0 = memory exhaustion risk</td></tr><tr><td>hblkhd</td><td>Gauge</td><td>Stable</td><td>Growth = large allocations moving to mmap</td></tr><tr><td>ordblks</td><td>Gauge</td><td>Varies</td><td>Extreme fragmentation (high ordblks + low fordblks)</td></tr><tr><td>hblks</td><td>Gauge</td><td>Stable</td><td>—</td></tr></tbody></table><p>Key derived metrics:</p>
+<table><thead><tr><th>Derived Metric</th><th>Formula</th><th>Alert</th></tr></thead><tbody><tr><td>Memory utilization ratio</td><td>uordblks / arena</td><td>Sustained &gt; 90% = investigate</td></tr><tr><td>Hourly growth rate</td><td>delta(uordblks[1h])</td><td>Consistently positive over 24h = potential leak</td></tr></tbody></table><p><strong>A common growth pattern:</strong>
+Long-running DROs can accumulate topic resolution cache entries from
+publishers that exit without issuing final advertisements.
+These entries are retained for the lifetime of the process.
+Watch for monotonic <code>uordblks</code> growth over days in environments where
+publishers cycle frequently.</p>
+<p><a id="dashboard-3--transport-loss-and-recovery"></a></p>
+<h2>Dashboard 3 — Transport Loss and Recovery</h2>
+<p>Detect packet loss, NAK storms, and unrecoverable data loss on the
+DRO's receiver-side transports.</p>
+<table><thead><tr><th>Metric</th><th>Type</th><th>Normal State</th><th>Alert Condition</th></tr></thead><tbody><tr><td>lost</td><td>Counter</td><td>0 or low rate</td><td>rate() above your environment's baseline</td></tr><tr><td>naksSent</td><td>Counter</td><td>0 or low rate</td><td>High rate = NAK storm potential</td></tr><tr><td>nakPcktsSent</td><td>Counter</td><td>Low</td><td>Correlate with naksSent for packet-level view</td></tr><tr><td>unrecoveredTmo</td><td>Counter</td><td>0</td><td>Any non-zero = investigate immediately (data lost to timeout)</td></tr><tr><td>unrecoveredTxw</td><td>Counter</td><td>0</td><td>Any non-zero = investigate immediately (data lost, transmit window exceeded)</td></tr><tr><td>ncfsRxDelay</td><td>Counter</td><td>0</td><td>Non-zero = source delaying retransmit (may self-resolve)</td></tr><tr><td>ncfsShed</td><td>Counter</td><td>0</td><td>Non-zero = source shedding NAKs (source is overloaded)</td></tr><tr><td>ncfsIgnored</td><td>Counter</td><td>0</td><td>Non-zero = source ignoring NAKs</td></tr><tr><td>ncfsUnknown</td><td>Counter</td><td>0</td><td>Non-zero = unexpected NCF type (unusual)</td></tr><tr><td>duplicateData</td><td>Counter</td><td>Low</td><td>High rate = retransmit storm or network path duplication</td></tr></tbody></table><p><strong>All transport stats above are cumulative counters.</strong>
+They increase monotonically over the lifetime of the DRO process and
+reset to zero on restart.</p>
+<ul>
+<li>Always use <code>rate()</code> or <code>increase()</code> to convert them to per-second
+rates or per-interval counts.
+The raw counter value is not meaningful to graph directly.</li>
+<li><code>rate()</code> automatically handles counter resets from DRO restarts.</li>
+<li>Alert conditions like &quot;unrecoveredTmo &gt; 0&quot; mean
+<code>increase(unrecoveredTmo[scrape_interval]) &gt; 0</code> — any new unrecovered
+datagrams since the last scrape.</li>
+</ul>
+<p><strong>Alert hierarchy:</strong></p>
+<table><thead><tr><th>Priority</th><th>Condition</th><th>Meaning</th></tr></thead><tbody><tr><td>Highest</td><td>unrecoveredTmo &gt; 0 OR unrecoveredTxw &gt; 0</td><td>Data permanently lost at this transport layer</td></tr><tr><td>Highest</td><td>ncfsShed &gt; 0</td><td>Upstream source is overloaded and refusing repairs</td></tr><tr><td>Warning</td><td>rate(lost) or rate(naksSent) above baseline</td><td>Loss occurring but may be recovered via retransmission</td></tr><tr><td>Info</td><td>duplicateData growing</td><td>Not harmful but indicates inefficiency</td></tr></tbody></table><p><strong>A note on severity calibration:</strong>
+The &quot;highest&quot; items represent genuine data loss at the transport layer.
+Whether that warrants a page-worthy alert or an
+investigate-next-business-day response depends on your application's
+tolerance and whether higher-layer recovery (e.g.,
+<a href="https://ultramessaging.github.io/currdoc/doc/Design/umfeatures.html#offtransportrecoveryotr">OTR</a>)
+can compensate.
+Calibrate alert severity to your SLAs.</p>
+<p><a id="dashboard-4--queue-and-backpressure"></a></p>
+<h2>Dashboard 4 — Queue and Backpressure</h2>
+<p>Detect forwarding congestion.
+The queue metrics are the DRO's backpressure indicators — when data
+cannot be forwarded fast enough, it queues here before being dropped.</p>
+<p><strong>Important:</strong>
+<code>dataBytesEnqueued</code> is a forwarding-path backpressure gauge, not a
+memory metric.
+Zero is its normal state.
+Sustained non-zero means a downstream peer or endpoint portal cannot
+keep up.</p>
+<table><thead><tr><th>Metric</th><th>Type</th><th>Normal State</th><th>Alert Condition</th></tr></thead><tbody><tr><td>dataBytesEnqueued</td><td>Gauge</td><td>0</td><td>Sustained non-zero = endpoint forwarding congested</td></tr><tr><td>dataBytesEnqueuedMax</td><td>Gauge</td><td>Low</td><td>High-water mark trending up = recurring congestion</td></tr><tr><td>dataBytesEnqueuedLimit</td><td>Gauge (config)</td><td>Fixed</td><td>Reference line for utilization calculation</td></tr><tr><td>unicastMsgBytesEnqueued</td><td>Gauge</td><td>0</td><td>Sustained non-zero = peer link congested (peer portals only)</td></tr><tr><td>unicastMsgBytesEnqueuedMax</td><td>Gauge</td><td>Low</td><td>High-water mark (peer portals only)</td></tr><tr><td>unicastMsgBytesEnqueuedLimit</td><td>Gauge (config)</td><td>Fixed</td><td>Reference line (peer portals only)</td></tr><tr><td>dataFragmentsDroppedWouldBlock</td><td>Counter</td><td>0</td><td>Any non-zero = data dropped due to queue full</td></tr><tr><td>unicastMsgsDroppedWouldBlock</td><td>Counter</td><td>0</td><td>Any non-zero = unicast messages dropped</td></tr></tbody></table><p>The two drop metrics are cumulative counters (see Dashboard 3 notes).
+Use <code>increase(dataFragmentsDroppedWouldBlock[scrape_interval]) &gt; 0</code> to
+detect new drops.</p>
+<p>Key derived metrics:</p>
+<table><thead><tr><th>Derived Metric</th><th>Formula</th><th>Alert</th></tr></thead><tbody><tr><td>Endpoint queue utilization</td><td>dataBytesEnqueued / dataBytesEnqueuedLimit</td><td>Alert at 80% (before drops occur)</td></tr><tr><td>Peer queue utilization</td><td>unicastMsgBytesEnqueued / unicastMsgBytesEnqueuedLimit</td><td>Alert at 80% (peer portals only)</td></tr></tbody></table><p><a id="dashboard-5--proxy-source-and-receiver-inventory"></a></p>
+<h2>Dashboard 5 — Proxy Source and Receiver Inventory</h2>
+<p>Track the DRO's proxy source and receiver counts over time.
+Sudden changes are an investigation trigger — they indicate that
+something in the DRO network changed, but the cause requires
+correlation with other dashboards (especially Dashboard 1) to diagnose.</p>
+<table><thead><tr><th>Metric</th><th>Type</th><th>Normal State</th><th>Alert Condition</th></tr></thead><tbody><tr><td>proxyReceivers</td><td>Gauge</td><td>Stable baseline</td><td>Sudden change — investigate</td></tr><tr><td>proxySources</td><td>Gauge</td><td>Stable baseline</td><td>Sudden change — investigate</td></tr><tr><td>receiverTopics</td><td>Gauge</td><td>Stable</td><td>—</td></tr><tr><td>receiverPcrePatterns</td><td>Gauge</td><td>Stable</td><td>—</td></tr></tbody></table><p><strong>What sudden changes might mean:</strong></p>
+<p>Proxy receivers are driven by receiver interest propagation across the
+DRO network.
+Proxy sources are driven by source advertisements.
+A sudden change in either count is usually a topology or connectivity
+event, not a problem with the topics themselves:</p>
+<ul>
+<li><strong>Jump up:</strong> A new DRO came online (or reconnected) with a TRD that
+has many receivers or sources — proxy receivers/sources are created on
+other portals to forward data toward them.
+Check if <code>gatewayCount</code> or <code>graphVersion</code> changed at the same time
+(Dashboard 1).</li>
+<li><strong>Drop down:</strong> A DRO went offline or a peer link dropped — proxy
+receivers/sources for the unreachable TRDs are torn down.
+Check <code>lastActivity</code> and peer state.</li>
+<li><strong>Gradual drift:</strong> Applications joining or leaving TRDs over time.
+Normal for dynamic environments, but sustained unexpected growth
+warrants a look at topic resolution traffic.</li>
+</ul>
+<p><strong>Limits of inference:</strong>
+These counts tell you <em>that</em> the DRO's forwarding state changed,
+not <em>why</em>.
+Always correlate with Dashboard 1 (topology) and Dashboard 3
+(transport health) before concluding.</p>
+<p>Establish baselines for your deployment, then alert on deviations
+(e.g., any count changing by more than 10% in a 5-minute window).</p>
+<p><a id="gauge-vs-counter-reference"></a></p>
+<h2>Gauge vs Counter Reference</h2>
+<p>When building queries, the distinction between counters and gauges
+determines which functions to use.
+Applying <code>rate()</code> to a gauge produces nonsensical values.</p>
+<p><strong>Gauges</strong> (graph directly; use <code>avg_over_time()</code>, <code>max_over_time()</code>):</p>
+<table><thead><tr><th>Metric</th><th>Why it is a gauge</th></tr></thead><tbody><tr><td>arena, uordblks, fordblks, hblkhd, ordblks, hblks</td><td>Snapshots of current memory state</td></tr><tr><td>dataBytesEnqueued, unicastMsgBytesEnqueued</td><td>Current queue depth (goes up and down)</td></tr><tr><td>dataBytesEnqueuedMax, unicastMsgBytesEnqueuedMax</td><td>High-water marks (reset on stat interval)</td></tr><tr><td>dataBytesEnqueuedLimit, unicastMsgBytesEnqueuedLimit</td><td>Config values (constant)</td></tr><tr><td>proxyReceivers, proxySources, receiverTopics, receiverPcrePatterns</td><td>Current counts (go up and down)</td></tr><tr><td>gatewayCount, trdCount</td><td>Current topology counts</td></tr><tr><td>topologySignature</td><td>Opaque identifier (hash) — use for cross-DRO comparison and change detection only</td></tr><tr><td>lastActivitySec, lastActivityUsec</td><td>Timestamp-derived</td></tr><tr><td>recalcDurationUsec, proxyRecRecalcDurationUsec</td><td>Duration of last recalc. Also use <code>changes()</code> to derive frequency — see Dashboard 1.</td></tr></tbody></table><p><strong>Counters</strong> (use <code>rate()</code> or <code>increase()</code>):</p>
+<table><thead><tr><th>Metric</th><th>Why it is a counter</th></tr></thead><tbody><tr><td>lost</td><td>Cumulative packets lost</td></tr><tr><td>naksSent, nakPcktsSent</td><td>Cumulative NAKs sent</td></tr><tr><td>unrecoveredTmo, unrecoveredTxw</td><td>Cumulative unrecovered datagrams</td></tr><tr><td>ncfsRxDelay, ncfsShed, ncfsIgnored, ncfsUnknown</td><td>Cumulative NCF counts</td></tr><tr><td>duplicateData</td><td>Cumulative duplicate datagrams</td></tr><tr><td>dataFragmentsDroppedWouldBlock</td><td>Cumulative endpoint drops</td></tr><tr><td>unicastMsgsDroppedWouldBlock</td><td>Cumulative peer drops</td></tr><tr><td>graphVersion</td><td>Monotonically increasing topology version</td></tr></tbody></table><p>If your monitoring stack uses Prometheus naming conventions,
+reserve the <code>_total</code> suffix for counters.
+Several DRO daemon stats are gauges and should not carry that suffix.</p>
+<p><a id="additional-recommended-metrics"></a></p>
+<h2>Additional Recommended Metrics</h2>
+<p>The daemon stats above cover the DRO-specific monitoring well.
+The following additions strengthen coverage.</p>
+<p><a id="priority-1--high-impact"></a></p>
+<h3>Priority 1 — High Impact</h3>
+<table><thead><tr><th>Metric</th><th>Why</th><th>Source</th></tr></thead><tbody><tr><td>Per-portal labels on all metrics</td><td>A single congested portal is invisible in aggregate numbers. Add a portal label to your exporter.</td><td>Exporter change</td></tr><tr><td>Peer RTT (min/mean/max)</td><td>Peer link quality; rising RTT precedes loss. Applies only if using peer portals.</td><td><code>dro_mon.proto</code> Peer.Send: rtt_min, rtt_mean, rtt_max</td></tr><tr><td>Per-portal drop breakdown by reason</td><td>Different drop reasons (blocking, not_operational, queue_failure) need different responses.</td><td><code>dro_mon.proto</code> Peer.Send: dropped_would_block, dropped_not_operational, dropped_queue_failure</td></tr></tbody></table><p><a id="priority-2--recommended"></a></p>
+<h3>Priority 2 — Recommended</h3>
+<table><thead><tr><th>Metric</th><th>Why</th><th>Source</th></tr></thead><tbody><tr><td>tr_dgrams_dropped_ver, tr_dgrams_dropped_type, tr_dgrams_dropped_malformed</td><td>Topic resolution health — corrupt or version-mismatched TR datagrams. Should always be 0.</td><td>UM library context stats</td></tr><tr><td>tr_rcv_unresolved_topics</td><td>On a DRO, this counts proxy receivers with downstream interest but no source in the adjacent TRD — the gap between demand and supply. Non-zero can be normal (wildcard interest spanning topics not published in every TRD). Baseline it; alert on sudden increases, which indicate source failures or topic resolution breakdown.</td><td>UM library context stats</td></tr><tr><td>fragments_unrecoverably_lost (conditional)</td><td>On a DRO, largely redundant with Dashboard 3 transport-level stats for UDP transports. Known to under-count. Only add if your DRO has TCP transport sessions where per-transport NAK/unrecovered stats do not apply. OTR and late-join operate end-to-end between applications and do not affect this stat on the DRO.</td><td>UM library context stats</td></tr><tr><td>Peer batching stats (batches, min/avg/max per batch)</td><td>Forwarding efficiency indicator. Peer portals only.</td><td><code>dro_mon.proto</code> Peer.Send</td></tr><tr><td>OS: CPU per-core utilization</td><td>The DRO runs 3 threads per portal (receive context, send context, and a third). The receive and send context threads do the forwarding work. If any core running one of these threads hits 100%, that portal is CPU-bound. Monitor per-core, not just total CPU.</td><td>OS monitoring</td></tr><tr><td>OS: Network interface drops/errors</td><td>Loss below the UM layer.</td><td>OS monitoring</td></tr><tr><td>OS: tnwgd process RSS/VSS</td><td>Complements glibc malloc stats with OS-level memory view.</td><td>OS monitoring</td></tr></tbody></table><p><a id="references"></a></p>
+<h2>References</h2>
+<ul>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/Gateway/html1/index.html#dromonitoring">DRO Monitoring</a> — setup and configuration.</li>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/Gateway/html1/index.html#umrouterwebmonitor">DRO Web Monitor</a> — field-level documentation for the web monitor.</li>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/Operations/monitoring.html">UM Monitoring</a> — general UM monitoring best practices.</li>
+<li><a href="https://ultramessaging.github.io/currdoc/doc/example/lbmmon.c">lbmmon.c</a> — example monitoring collector.</li>
+<li><a href="monitoring-notes.html">Monitoring Notes</a> — UM library statistics guidance (context, receiver, source stats).</li>
+</ul>
+<br/>
+<br/>
+©  Informatica. All Rights Reserved
+<hr>
+<p>KB <a href="home.html">Home</a> | <a href="index.html">Index</a></p>
+<p>UM <a href="https://ultramessaging.github.io/">Home</a></p>
+<p>See <a href="https://ultramessaging.github.io/#notices">Notices</a> for important information.
+</body></html>

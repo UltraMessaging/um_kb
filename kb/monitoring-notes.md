@@ -309,7 +309,14 @@ TBD
 
 # DRO Statistics
 
-TBD
+The DRO publishes daemon statistics that are specific to its role as a
+message router — topology state, forwarding queues, proxy source and
+receiver counts, memory, and recalculation costs.
+These are separate from (and in addition to) the UM library statistics
+described above, which the DRO also publishes for each portal context.
+
+For a detailed breakdown of DRO daemon stats organized into monitoring
+dashboards with alerting guidance, see [[DRO Monitoring Dashboards]].
 
 # SRS Statistics
 
