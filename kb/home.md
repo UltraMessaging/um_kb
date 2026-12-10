@@ -23,6 +23,8 @@ If you don't find what you're looking for here, try there.
 
 Here are a few recently added articles:
 
+* [[DRO Monitoring Dashboards]] - Five operational dashboards for DRO/tnwgd: health, throughput, peer, portal, and recalculation monitoring.
+
 * [[Native Callback Receivers]] - Bypass JVM safepoints on the Java receive path using native C callbacks.
 
 * [[Two Store Hosts]] - Run Stores on two servers instead of three.
@@ -30,5 +32,3 @@ Here are a few recently added articles:
 * [[Packet Loss]] - The hows, whys, and what-to-dos.
 
 * [[UM in the Cloud Notes]] - What to think about when migrating UM to the Cloud.
-
-* [[Lbmrd NAT Notes]] - Explanation and demonstration of UM's "NAT" capabilities of the "lbmrd" resolver daemon.
