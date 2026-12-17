@@ -23,6 +23,13 @@
         • <a href="#how-xsp-changes-the-picture">How XSP changes the picture</a><br />
         • <a href="#java-nativecbxspjava">Java: <code>NativeCBXSP.java</code></a><br />
         • <a href="#c-nativecbxspc">C: <code>nativecbxsp.c</code></a><br />
+    • <a href="#example-3-wildcard-native-callback-receiver">Example 3: Wildcard Native Callback Receiver</a><br />
+        • <a href="#how-it-works">How it works</a><br />
+        • <a href="#java-nativecbwildjava">Java: <code>NativeCBWild.java</code></a><br />
+    • <a href="#example-4-hot-failover-native-callback-receiver">Example 4: Hot-Failover Native Callback Receiver</a><br />
+        • <a href="#how-it-works">How it works</a><br />
+        • <a href="#java-nativecbhfjava">Java: <code>NativeCBHF.java</code></a><br />
+        • <a href="#c-nativehfcbc">C: <code>nativehfcb.c</code></a><br />
     • <a href="#building">Building</a><br />
     • <a href="#running">Running</a><br />
     • <a href="#key-points">Key Points</a><br />
@@ -37,21 +44,20 @@ JNI upcall into Java on the message-delivery path.  Because the C
 callback runs on a pthread that the JVM does not manage, JVM safepoints
 (garbage collection, JIT deoptimization, biased-lock revocation) cannot
 stall message delivery.</p>
-<p>This article provides two runnable examples:</p>
+<p>This article provides four runnable examples:</p>
 <ol>
 <li><strong>Standard receiver</strong> — a plain <code>LBMReceiver</code> with a native callback.</li>
 <li><strong>XSP receiver</strong> — the same native callback, but with transport
 sessions mapped to XSP threads via a round-robin
 <code>LBMTransportMappingCallback</code>.</li>
+<li><strong>Wildcard receiver</strong> — an <code>LBMWildcardReceiver</code> subscribing to a
+topic pattern, using the same C callback as Example 1.</li>
+<li><strong>Hot-Failover receiver</strong> — an <code>LBMHotFailoverReceiver</code> with a C
+callback that reads the HF sequence number and detects duplicates.</li>
 </ol>
 <p>For the full feature description, see the
 <a href="https://ultramessaging.github.io/currdoc/doc/Design/applicationdesignprinciples.html#nativecallbackreceivers">Native Callback Receivers (Java)</a>
 section in the Concepts Guide.</p>
-<blockquote>
-<p><strong>Note:</strong> Wildcard receiver and Hot-Failover receiver examples are not
-yet included.  The API supports all three receiver types; see the
-Concepts Guide for the constructor signatures.</p>
-</blockquote>
 <p><a id="when-to-use"></a></p>
 <h2>When to Use</h2>
 <p>Adopt native callbacks only after profiling shows that JVM safepoint
@@ -179,6 +185,14 @@ Java_NativeCB_nativeCallbackFn(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     return (jlong)(intptr_t)&amp;rcv_handle_msg;
+}
+
+/* Wildcard example (NativeCBWild) loads the same library and
+ * calls the same callback; JNI needs a matching entry point. */
+JNIEXPORT jlong JNICALL
+Java_NativeCBWild_nativeCallbackFn(JNIEnv *env, jclass cls)
+{
+    return Java_NativeCB_nativeCallbackFn(env, cls);
 }
 </code></pre>
 <p><a id="example-2-xsp--native-callback-receiver"></a></p>
@@ -335,6 +349,184 @@ Java_NativeCBXSP_nativeCallbackFn(JNIEnv *env, jclass cls)
     return (jlong)(intptr_t)&amp;rcv_handle_msg;
 }
 </code></pre>
+<p><a id="example-3-wildcard-native-callback-receiver"></a></p>
+<h2>Example 3: Wildcard Native Callback Receiver</h2>
+<p><a id="how-it-works"></a></p>
+<h3>How it works</h3>
+<p>A wildcard receiver subscribes to a topic <em>pattern</em> instead of a single
+topic.  The key insight: the C callback is identical to Example 1 — UM
+calls the same <code>lbm_rcv_cb_proc</code> for every message from every source
+whose topic matches the pattern.  The wildcard-specific
+create/delete/compare callbacks run Java-side during source <em>discovery</em>
+only, never on the per-message hot path, so they do not affect delivery
+latency.</p>
+<p><a id="java-nativecbwildjava"></a></p>
+<h3>Java: <code>NativeCBWild.java</code></h3>
+<pre><code class="language-java">import com.latencybusters.lbm.*;
+
+public class NativeCBWild {
+
+    static { System.loadLibrary(&quot;nativecb&quot;); }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length &lt; 1) {
+            System.err.println(&quot;usage: NativeCBWild &lt;pattern&gt; [runSeconds]&quot;);
+            System.exit(2);
+        }
+        String pattern = args[0];
+        long runSeconds = args.length &gt; 1 ? Long.parseLong(args[1]) : 30;
+
+        new LBM().setLogger(
+            (level, message) -&gt; System.err.println(&quot;[LBM] &quot; + message));
+        LBMContext ctx = new LBMContext(new LBMContextAttributes());
+
+        long fnPtr = nativeCallbackFn();
+        NativeLBMReceiverCallback nativeCb =
+                new NativeLBMReceiverCallback(fnPtr, 0);
+
+        LBMReceiverAttributes rcvAttr = new LBMReceiverAttributes();
+        LBMWildcardReceiverAttributes wcAttr =
+                new LBMWildcardReceiverAttributes();
+        LBMWildcardReceiver wrcv = new LBMWildcardReceiver(
+                ctx, pattern, rcvAttr, wcAttr, nativeCb);
+
+        System.out.printf(&quot;Wildcard receiver on pattern '%s'%n&quot;, pattern);
+        System.out.println(
+            &quot;Callback runs on UM context thread; NO JVM upcall.&quot;);
+
+        try {
+            Thread.sleep(runSeconds * 1000);
+        } finally {
+            wrcv.close();
+            ctx.close();
+        }
+    }
+
+    private static native long nativeCallbackFn();
+}
+</code></pre>
+<p>The C side is the same <code>nativecb.c</code> from Example 1 — no changes needed.
+Build <code>NativeCBWild.java</code> the same way as <code>NativeCB.java</code>, and reuse
+<code>libnativecb.so</code>.</p>
+<p><a id="example-4-hot-failover-native-callback-receiver"></a></p>
+<h2>Example 4: Hot-Failover Native Callback Receiver</h2>
+<p><a id="how-it-works"></a></p>
+<h3>How it works</h3>
+<p>A Hot-Failover (HF) receiver de-duplicates a logical stream published
+redundantly by two or more sources.  The core HF receiver collapses
+redundant copies <em>before</em> the C callback runs, so the callback normally
+sees each logical message exactly once.</p>
+<p>The C callback is nearly identical to Example 1, with two HF-specific
+additions:</p>
+<ul>
+<li><strong>HF sequence number.</strong> The callback reads <code>msg-&gt;hf_sequence_number</code>
+(32-bit or 64-bit, as indicated by <code>LBM_MSG_FLAG_HF_32</code> /
+<code>LBM_MSG_FLAG_HF_64</code>) for ordering and gap detection.</li>
+<li><strong>HF duplicate flag.</strong> If <code>hf_duplicate_delivery</code> is enabled on the
+receiver, late redundant copies arrive flagged with
+<code>LBM_MSG_FLAG_HF_DUPLICATE</code> and can be counted or discarded.</li>
+</ul>
+<p><a id="java-nativecbhfjava"></a></p>
+<h3>Java: <code>NativeCBHF.java</code></h3>
+<pre><code class="language-java">import com.latencybusters.lbm.*;
+
+public class NativeCBHF {
+
+    static { System.loadLibrary(&quot;nativehfcb&quot;); }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length &lt; 1) {
+            System.err.println(&quot;usage: NativeCBHF &lt;topic&gt; [runSeconds]&quot;);
+            System.exit(2);
+        }
+        String topic = args[0];
+        long runSeconds = args.length &gt; 1 ? Long.parseLong(args[1]) : 30;
+
+        new LBM().setLogger(
+            (level, message) -&gt; System.err.println(&quot;[LBM] &quot; + message));
+        LBMContext ctx = new LBMContext(new LBMContextAttributes());
+
+        long fnPtr = nativeCallbackFn();
+        NativeLBMReceiverCallback nativeCb =
+                new NativeLBMReceiverCallback(fnPtr, 0);
+
+        LBMTopic tp = ctx.lookupTopic(topic);
+        LBMHotFailoverReceiver hfrcv =
+                new LBMHotFailoverReceiver(ctx, tp, nativeCb);
+
+        System.out.printf(&quot;HF receiver created on topic '%s'%n&quot;, topic);
+        System.out.println(
+            &quot;Callback runs on UM context thread; NO JVM upcall.&quot;);
+
+        try {
+            Thread.sleep(runSeconds * 1000);
+        } finally {
+            hfrcv.close();
+            ctx.close();
+        }
+    }
+
+    private static native long nativeCallbackFn();
+}
+</code></pre>
+<p><a id="c-nativehfcbc"></a></p>
+<h3>C: <code>nativehfcb.c</code></h3>
+<p>This is Example 1's callback with the addition of HF sequence number
+reading and duplicate detection:</p>
+<pre><code class="language-c">#include &lt;jni.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;lbm/lbm.h&gt;
+
+static int64_t read_hf_sqn(const lbm_msg_t *msg)
+{
+    if (msg-&gt;flags &amp; LBM_MSG_FLAG_HF_64)
+        return (int64_t)msg-&gt;hf_sequence_number.u64;
+    if (msg-&gt;flags &amp; LBM_MSG_FLAG_HF_32)
+        return (int64_t)msg-&gt;hf_sequence_number.u32;
+    return -1;
+}
+
+int rcv_handle_msg(lbm_rcv_t *rcv, lbm_msg_t *msg, void *clientd)
+{
+    (void)rcv; (void)clientd;
+
+    switch (msg-&gt;type) {
+    case LBM_MSG_DATA:
+        if (msg-&gt;flags &amp; LBM_MSG_FLAG_HF_DUPLICATE) {
+            printf(&quot;[%s] HF duplicate (hf_sqn=%lld), skipped\n&quot;,
+                   msg-&gt;topic_name, (long long)read_hf_sqn(msg));
+            break;
+        }
+        printf(&quot;[%s][%s] hf_sqn=%lld, %lu bytes\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source,
+               (long long)read_hf_sqn(msg),
+               (unsigned long)msg-&gt;len);
+        break;
+    case LBM_MSG_BOS:
+        printf(&quot;[%s][%s], Beginning of Transport Session\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source);
+        break;
+    case LBM_MSG_EOS:
+        printf(&quot;[%s][%s], End of Transport Session\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source);
+        break;
+    case LBM_MSG_UNRECOVERABLE_LOSS:
+        printf(&quot;[%s][%s][%u], LOST\n&quot;,
+               msg-&gt;topic_name, msg-&gt;source, msg-&gt;sequence_number);
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_NativeCBHF_nativeCallbackFn(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)&amp;rcv_handle_msg;
+}
+</code></pre>
 <p><a id="building"></a></p>
 <h2>Building</h2>
 <p>Set environment variables for your UM installation (adjust paths as
@@ -364,6 +556,17 @@ gcc -shared -fPIC -pthread -Wall -std=gnu99 \
     -L$LBM/lib nativecbxsp.c -llbm -lm -o libnativecbxsp.so
 
 javac -classpath $CLASSPATH NativeCBXSP.java
+
+# Example 3: wildcard receiver (reuses libnativecb.so from Example 1)
+javac -classpath $CLASSPATH NativeCBWild.java
+
+# Example 4: hot-failover receiver
+gcc -shared -fPIC -pthread -Wall -std=gnu99 \
+    -I$JAVA_HOME/include -I$JAVA_HOME/include/linux \
+    -I$LBM/include -I$LBM/include/lbm \
+    -L$LBM/lib nativehfcb.c -llbm -lm -o libnativehfcb.so
+
+javac -classpath $CLASSPATH NativeCBHF.java
 </code></pre>
 <p><a id="running"></a></p>
 <h2>Running</h2>
@@ -379,6 +582,14 @@ java -Djava.library.path=.:$LBM/lib \
 # Example 2: XSP native callback receiver (30 seconds).
 java -Djava.library.path=.:$LBM/lib \
      -classpath $CLASSPATH NativeCBXSP mytopic 30
+
+# Example 3: wildcard receiver (pattern &quot;my.*&quot; matches mytopic).
+java -Djava.library.path=.:$LBM/lib \
+     -classpath $CLASSPATH NativeCBWild &quot;my.*&quot; 30
+
+# Example 4: hot-failover receiver (run two lbmsrc for redundancy).
+java -Djava.library.path=.:$LBM/lib \
+     -classpath $CLASSPATH NativeCBHF mytopic 30
 </code></pre>
 <p>Expected output (Example 1):</p>
 <pre><code>Receiver created on topic 'mytopic'
@@ -418,6 +629,17 @@ structures must be protected (e.g., MPSC ring buffer).</p>
 <li><p><strong>Lifecycle.</strong> Java still owns receiver creation, deletion,
 statistics, and attribute get/set.  Calling <code>rcv.close()</code> tears down
 the receiver the same way as a Java-callback receiver.</p>
+</li>
+<li><p><strong>Wildcard: same C callback, different Java wiring.</strong> The C callback
+for a wildcard receiver is identical to a plain receiver.  The
+wildcard-specific create/delete/compare callbacks run Java-side during
+source <em>discovery</em> only, not on the per-message path.</p>
+</li>
+<li><p><strong>Hot-Failover: HF de-duplication happens before the callback.</strong>  The
+core HF receiver collapses redundant copies before calling the C
+callback.  The callback can read <code>msg-&gt;hf_sequence_number</code> for
+ordering and check <code>LBM_MSG_FLAG_HF_DUPLICATE</code> for late duplicates
+(when <code>hf_duplicate_delivery</code> is enabled).</p>
 </li>
 </ul>
 <p><a id="related"></a></p>
