@@ -23,6 +23,8 @@ If you don't find what you're looking for here, try there.
 
 Here are a few recently added articles:
 
+* [[DRO Memory Growth]] - Where DRO memory is consumed, why it stays elevated after bursts, and how to reduce it with batching, queue sizing, and allocator tuning.
+
 * [[DRO Monitoring Dashboards]] - Five operational dashboards for DRO/tnwgd: health, throughput, peer, portal, and recalculation monitoring.
 
 * [[Native Callback Receivers]] - Bypass JVM safepoints on the Java receive path using native C callbacks.
@@ -30,5 +32,3 @@ Here are a few recently added articles:
 * [[Two Store Hosts]] - Run Stores on two servers instead of three.
 
 * [[Packet Loss]] - The hows, whys, and what-to-dos.
-
-* [[UM in the Cloud Notes]] - What to think about when migrating UM to the Cloud.

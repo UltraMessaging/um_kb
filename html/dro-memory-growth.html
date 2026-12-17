@@ -1,0 +1,269 @@
+<html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>DRO Memory Growth</title>
+<link rel="stylesheet" href="kb.css"/>
+</head>
+<body bgcolor="#ffffff">
+<a href="https://informatica.com"><img src="../infa_logo.png" width="200" height="69" alt="Informatica"/></a>
+<br/>
+<p><b>Ultra Messaging Knowledge Base</b></p>
+<hr>
+<p><a id="dro-memory-growth"></a></p>
+<h1>DRO Memory Growth</h1>
+<p>Long-running DROs can exhibit memory growth that exceeds the configured
+<code>max-queue</code> limits.</p>
+<!-- mdtoc-start -->
+<p>• <a href="#dro-memory-growth">DRO Memory Growth</a><br />
+    • <a href="#introduction">Introduction</a><br />
+    • <a href="#bounded-vs-unbounded-memory-consumers">Bounded vs. Unbounded Memory Consumers</a><br />
+        • <a href="#bounded-consumers">Bounded Consumers</a><br />
+        • <a href="#unbounded-or-uncapped-consumers">Unbounded or Uncapped Consumers</a><br />
+    • <a href="#why-memory-stays-elevated-after-a-burst">Why Memory Stays Elevated After a Burst</a><br />
+        • <a href="#how-glibc-retains-freed-memory">How glibc Retains Freed Memory</a><br />
+    • <a href="#reducing-memory-growth">Reducing Memory Growth</a><br />
+        • <a href="#1-enable-peer-batching-most-impactful-for-wan-links">1. Enable Peer Batching (Most Impactful for WAN Links)</a><br />
+        • <a href="#2-right-size-max-queue">2. Right-Size max-queue</a><br />
+        • <a href="#3-tune-glibcs-memory-return-behavior">3. Tune glibc's Memory Return Behavior</a><br />
+        • <a href="#4-consider-an-alternative-allocator">4. Consider an Alternative Allocator</a><br />
+        • <a href="#5-monitor-and-baseline">5. Monitor and Baseline</a><br />
+    • <a href="#diagnosing-a-memory-growth-incident">Diagnosing a Memory Growth Incident</a><br />
+    • <a href="#references">References</a></p>
+<!-- TOC created by './mdtoc.pl kb/dro-memory-growth.md' (see https://github.com/fordsfords/mdtoc) -->
+<!-- mdtoc-end -->
+<p><a id="introduction"></a></p>
+<h2>Introduction</h2>
+<p>This article explains where DRO memory is consumed, why the process
+footprint can remain elevated after a burst subsides, and what
+operators can do about it.</p>
+<p>This article covers the DRO daemon process (<code>tnwgd</code>) specifically.
+For general UM library monitoring guidance, see
+<a href="monitoring-notes.html">Monitoring Notes</a>.
+For DRO daemon statistics and dashboards, see
+<a href="dro-monitoring-dashboards.html">DRO Monitoring Dashboards</a>.</p>
+<p><a id="bounded-vs-unbounded-memory-consumers"></a></p>
+<h2>Bounded vs. Unbounded Memory Consumers</h2>
+<p>The DRO has several internal memory consumers.
+Most are bounded by configuration, but the configured limits track
+<strong>application data only</strong> and do not include per-message overhead
+structures.
+The actual memory footprint is always higher than the configured
+limits suggest.</p>
+<p><a id="bounded-consumers"></a></p>
+<h3>Bounded Consumers</h3>
+<p>These grow during bursts but are limited by configuration:</p>
+<table><thead><tr><th>Consumer</th><th>Configured limit</th><th>What it counts</th><th>What it does NOT count</th></tr></thead><tbody><tr><td>Portal data queue</td><td><code>&lt;max-queue&gt;</code> (default 1,000,000 bytes)</td><td>Wire payload length of each message</td><td>Queue-entry wrapper (~16 bytes), retained message object (~760-800 bytes on 64-bit Linux with inline topic name and source identifier buffers), queue node overhead, allocator metadata</td></tr><tr><td>Peer UIM queue</td><td><code>&lt;uim-max-queue&gt;</code> (default: 10% of <code>&lt;max-queue&gt;</code>)</td><td>UIM message bytes</td><td>Same per-message overhead as the data queue</td></tr><tr><td>Proxy source transmission windows</td><td>LBT-RM/LBT-RU transport window size</td><td>Application data in the retransmit window</td><td>Per-message overhead structures. For very small messages, many more messages fit in the window, so the overhead ratio is higher. The number of windows is multiplied by the number of UDP-based transport sessions the DRO creates.</td></tr><tr><td>Proxy receiver buffers</td><td>Receive buffer size per transport session</td><td>—</td><td>Transport loss map per UDP-based transport session. Note that the DRO does not use an order map since it forwards fragments as they arrive without reassembly.</td></tr><tr><td>Context-level queues</td><td>Per-resource queue depth</td><td>—</td><td>Driven by rate of enqueue vs. rate of delivery for each resource</td></tr></tbody></table><p><strong>The overhead multiplier depends on message size.</strong>
+For a 100-byte payload, the per-message overhead on the data queue
+(~800 bytes of internal structures) is roughly 8x the payload.
+For a 1,000-byte payload, the overhead is roughly 1.8x.
+Market data messages (typically 50-500 bytes) fall in the 2-8x range.</p>
+<p>A <code>&lt;max-queue&gt;</code> of 500 MB with an average 200-byte message
+therefore consumes approximately 2 GB of actual memory when the
+queue is full — not 500 MB.</p>
+<p><a id="unbounded-or-uncapped-consumers"></a></p>
+<h3>Unbounded or Uncapped Consumers</h3>
+<table><thead><tr><th>Consumer</th><th>Versions affected</th><th>Notes</th></tr></thead><tbody><tr><td>Endpoint portal UIM queue</td><td>Before UM 6.18</td><td>Prior to 6.18, UIM messages on endpoint portals were queued without a size limit. If incoming UIM rate exceeded forwarding bandwidth for an extended period, the queue could grow until the OS killed the process (OOM). Fixed in UM 6.18. Note that <strong>peer portals</strong> have always bounded their UIM queue via <code>&lt;uim-max-queue&gt;</code> (default: 10% of <code>&lt;max-queue&gt;</code>). The 6.18 fix extends similar bounding to endpoint portals.</td></tr><tr><td>Topic resolution (TR) cache</td><td>All current versions</td><td>The TR cache retains entries for sources that have exited without issuing final advertisements. These entries accumulate for the lifetime of the process. In environments with frequent source churn (publishers restarting, proxy sources cycling), this produces slow monotonic growth. An enhancement to bound this cache is planned.</td></tr></tbody></table><p><a id="why-memory-stays-elevated-after-a-burst"></a></p>
+<h2>Why Memory Stays Elevated After a Burst</h2>
+<p>All of the bounded consumers listed above are expected to expand
+during bursts (end-of-day processing, high-volatility market events,
+WAN congestion episodes, retry storms) and are expected to persist
+at an elevated memory footprint afterward.</p>
+<p>This is not a memory leak.
+A leak is where the program loses all references to an allocation and
+never frees it.
+In this case, the DRO correctly frees the memory when queues drain,
+proxy sources are deleted, or transport sessions are torn down.
+However, the standard glibc memory allocator (<code>ptmalloc2</code>) often does
+not return freed memory to the operating system.</p>
+<p><a id="how-glibc-retains-freed-memory"></a></p>
+<h3>How glibc Retains Freed Memory</h3>
+<p>glibc's allocator manages memory in per-thread pools called
+<strong>arenas</strong>.
+By default, glibc creates up to <code>8 × number_of_cores</code> arenas.
+On a 16-core machine, that can mean up to 128 independent memory
+pools, each with its own free list.</p>
+<p>When the DRO frees a message buffer, the memory goes onto that
+arena's free list.
+The operating system still considers those pages as part of the
+process's resident set (RSS), even though the DRO is no longer using
+them.
+glibc can only shrink the heap by releasing free space at the
+<strong>top</strong> of the <code>brk</code> heap.
+If even one small allocation sits at the top, everything below it
+remains mapped — regardless of how much free space exists below.</p>
+<p>This produces the characteristic pattern:</p>
+<ul>
+<li><strong>During a burst:</strong> <code>uordblks</code> (allocated bytes) rises as queues fill.</li>
+<li><strong>After the burst:</strong> <code>uordblks</code> drops as queues drain, but <code>arena</code>
+(total heap pool) stays at the high-water mark.</li>
+<li><strong>The gap</strong> <code>arena - uordblks</code> = freed-but-not-returned memory
+(fragmentation).</li>
+<li><strong>Only a restart</strong> releases all pages, because the process exits and
+the OS unmaps everything.</li>
+</ul>
+<p>The DRO's web monitor and daemon stats expose the <code>mallinfo</code> fields
+(<code>arena</code>, <code>uordblks</code>, <code>fordblks</code>, etc.) for diagnosing this.
+See <a href="dro-monitoring-dashboards.html">DRO Monitoring Dashboards</a>,
+Dashboard 2 — Memory Health.</p>
+<p><strong>32-bit overflow caveat:</strong>
+The DRO currently uses glibc's <code>mallinfo()</code> call, which returns
+32-bit signed integers.
+Values wrap at approximately 2 GB.
+If the DRO's arena exceeds 2 GB, the reported <code>mallinfo</code> values
+will be incorrect (wrapped or negative).
+For DROs with memory footprints above 2 GB, use OS-level tools
+instead:</p>
+<ul>
+<li><code>/proc/&lt;pid&gt;/status</code> → <code>VmRSS</code> (resident set size)</li>
+<li><code>/proc/&lt;pid&gt;/smaps_rollup</code> (detailed RSS + PSS + swap)</li>
+<li><code>pmap -x &lt;pid&gt;</code> (per-mapping breakdown)</li>
+</ul>
+<p>The <code>mallinfo</code> page is still useful when values are under 2 GB —
+for example, early in a congestion episode or on a lightly loaded
+DRO — particularly for checking the ratio of allocated
+(<code>uordblks</code>) to total arena.</p>
+<p><a id="reducing-memory-growth"></a></p>
+<h2>Reducing Memory Growth</h2>
+<p><a id="1-enable-peer-batching-most-impactful-for-wan-links"></a></p>
+<h3>1. Enable Peer Batching (Most Impactful for WAN Links)</h3>
+<p>The DRO's peer portal batching coalesces multiple messages into a
+single send operation.
+Without batching (<code>&lt;min-length&gt;</code> set to 1), every message is queued
+and sent individually — maximizing the number of allocations, the
+per-message overhead ratio, and the resulting fragmentation.</p>
+<pre><code class="language-xml">&lt;peer&gt;
+  &lt;smart-batch&gt;1&lt;/smart-batch&gt;
+  &lt;batching&gt;
+    &lt;min-length&gt;4096&lt;/min-length&gt;
+  &lt;/batching&gt;
+&lt;/peer&gt;
+</code></pre>
+<p>The product documentation notes that large <code>&lt;min-length&gt;</code> values
+&quot;will not produce significant latency outliers&quot; when combined with
+<code>&lt;smart-batch&gt;</code>.
+Smart batching flushes the buffer when no more messages are waiting,
+so latency only increases when multiple messages arrive
+back-to-back.</p>
+<p><code>&lt;smart-batch&gt;</code> can also be set on <strong>endpoint</strong> portals, where it
+controls flushing of LBM implicit batching on the endpoint's proxy
+sources.
+Enabling it on endpoints primarily reduces forwarding latency (proxy
+source buffers are flushed promptly after each receive batch) rather
+than reducing memory growth directly — the memory growth issue is
+typically on the peer portal's forwarding queue, not the endpoint's
+LBM batching buffers.
+For best results, enable <code>&lt;smart-batch&gt;</code> on both endpoint and peer
+portals.</p>
+<p><a id="2-right-size-max-queue"></a></p>
+<h3>2. Right-Size max-queue</h3>
+<p>A large <code>&lt;max-queue&gt;</code> allows more messages to be queued before
+drops begin.
+However, because the actual memory is a multiple of the configured
+value (see the overhead table above), a very large <code>&lt;max-queue&gt;</code> can
+consume much more memory than expected.</p>
+<p>Consider whether dropping messages earlier (a smaller queue) is
+preferable to a larger memory footprint.
+The DRO logs &quot;dropping data due to high volume&quot; when it drops, so
+the trade-off is visible in the log.</p>
+<p><a id="3-tune-glibcs-memory-return-behavior"></a></p>
+<h3>3. Tune glibc's Memory Return Behavior</h3>
+<p>glibc provides environment variables that control how aggressively
+it returns freed memory to the OS.
+These must be set before starting <code>tnwgd</code>.</p>
+<p><strong><code>MALLOC_TRIM_THRESHOLD_</code></strong> controls how much free space at the top
+of the heap triggers a release back to the OS.</p>
+<ul>
+<li>The historical default is 128 KB (131072 bytes).</li>
+<li>However, if the variable is not set, glibc <strong>dynamically adjusts</strong>
+the threshold upward based on the application's allocation pattern.
+It can grow to several megabytes to avoid excessive system calls.</li>
+<li><strong>Important:</strong> Setting this variable to <em>any</em> value disables the
+dynamic adjustment and fixes the threshold.</li>
+<li>A lower value reclaims memory more aggressively but costs more CPU
+(more <code>brk</code>/<code>madvise</code> system calls).</li>
+</ul>
+<table><thead><tr><th>Goal</th><th>Value</th><th>Trade-off</th></tr></thead><tbody><tr><td>Aggressive reclaim</td><td>131072 (128 KB)</td><td>Fastest memory return; may cause CPU overhead under sustained high throughput</td></tr><tr><td>Balanced</td><td>262144 (256 KB)</td><td>Good middle ground for most deployments</td></tr><tr><td>Conservative</td><td>524288 (512 KB)</td><td>Minimal CPU impact; slower memory return</td></tr></tbody></table><p><strong><code>MALLOC_ARENA_MAX</code></strong> limits the number of per-thread memory pools.</p>
+<ul>
+<li>Reducing this from the default (8 × cores) concentrates allocations
+into fewer arenas, which reduces fragmentation.</li>
+<li>The trade-off is increased lock contention between threads.</li>
+<li>For a DRO (which runs a small number of threads per portal), values
+of 2-4 are reasonable.</li>
+</ul>
+<p>Example:</p>
+<pre><code>export MALLOC_TRIM_THRESHOLD_=131072
+export MALLOC_ARENA_MAX=4
+</code></pre>
+<p><strong>Test in a non-production environment first</strong> to verify that the
+CPU trade-off is acceptable under your traffic profile.</p>
+<p><a id="4-consider-an-alternative-allocator"></a></p>
+<h3>4. Consider an Alternative Allocator</h3>
+<p><code>jemalloc</code> and <code>tcmalloc</code> handle multi-threaded allocation patterns
+and memory return more efficiently than glibc's default allocator.
+They use size-class slabs with per-page return
+(<code>madvise(MADV_DONTNEED)</code>), which handles the DRO's
+burst-and-drain allocation pattern well.</p>
+<p>An alternative allocator can be loaded via <code>LD_PRELOAD</code> without
+rebuilding the DRO:</p>
+<pre><code>export LD_PRELOAD=/path/to/libjemalloc.so
+</code></pre>
+<p>This has not been formally qualified by UM Engineering for all DRO
+versions.
+Validate in a test environment with representative traffic before
+production use.</p>
+<p><a id="5-monitor-and-baseline"></a></p>
+<h3>5. Monitor and Baseline</h3>
+<p>Use the DRO's <code>mallinfo</code> statistics (or OS-level tools for footprints
+above 2 GB) to establish a baseline and detect growth:</p>
+<ul>
+<li><strong>During normal operation:</strong> record <code>arena</code> and <code>uordblks</code>
+(or <code>VmRSS</code> from <code>/proc/&lt;pid&gt;/status</code>).</li>
+<li><strong>During a burst:</strong> watch <code>uordblks</code> (or <code>VmRSS</code>) rise.</li>
+<li><strong>After the burst:</strong> if <code>uordblks</code> returns to baseline but <code>arena</code>
+stays elevated, the gap is glibc fragmentation (freed but not
+returned).</li>
+<li><strong>If <code>uordblks</code> does not return to baseline,</strong> investigate
+whether a DRO queue or cache is retaining data.</li>
+</ul>
+<p>See <a href="dro-monitoring-dashboards.html">DRO Monitoring Dashboards</a>,
+Dashboard 2 — Memory Health, for the full set of <code>mallinfo</code> metrics
+and alerting guidance.</p>
+<p><a id="diagnosing-a-memory-growth-incident"></a></p>
+<h2>Diagnosing a Memory Growth Incident</h2>
+<p>When investigating a DRO with elevated RSS, collect the following:</p>
+<ol>
+<li><strong>Memory statistics</strong> — either the GNU malloc info page from the
+DRO web monitor (the <code>mallinfo</code> page), or if the footprint exceeds
+2 GB, use <code>/proc/&lt;pid&gt;/status</code> (<code>VmRSS</code>) and
+<code>/proc/&lt;pid&gt;/smaps_rollup</code> instead (see the 32-bit overflow
+caveat above). Capture during the episode and again after queues
+have drained.</li>
+<li><strong>Portal statistics:</strong> <code>dataBytesEnqueued</code>,
+<code>dataBytesEnqueuedMax</code>, <code>proxySources</code> — to show how much of
+<code>&lt;max-queue&gt;</code> was actually used and how many proxy sources were
+active.</li>
+<li><strong>Typical message payload size</strong> — this determines the overhead
+multiplier and the actual memory per unit of <code>&lt;max-queue&gt;</code>.</li>
+<li><strong>DRO log</strong> — look for the <code>Gwd-6945-1</code> / <code>Gwd-6945-2</code> /
+<code>Gwd-6945-3</code> sequence (began enqueueing / dropping / completed
+flushing) and <code>Gwd-10434-1</code> (removed enqueued messages due to
+proxy source delete).</li>
+<li><strong>Host memory chart</strong> — RSS or &quot;Used (Other)&quot; over days,
+correlated with the DRO log timestamps.</li>
+</ol>
+<p><a id="references"></a></p>
+<h2>References</h2>
+<ul>
+<li><a href="dro-monitoring-dashboards.html">DRO Monitoring Dashboards</a> —
+Dashboard 2 (Memory Health) covers mallinfo metrics and alerting.</li>
+<li><a href="monitoring-notes.html">Monitoring Notes</a> — General UM library
+monitoring.</li>
+<li><a href="configuring-udp-based-transports.html">Configuring UDP-Based Transports</a> —
+Transport buffer sizing.</li>
+</ul>
+<br/>
+<br/>
+©  Informatica. All Rights Reserved
+<hr>
+<p>KB <a href="home.html">Home</a> | <a href="index.html">Index</a></p>
+<p>UM <a href="https://ultramessaging.github.io/">Home</a></p>
+<p>See <a href="https://ultramessaging.github.io/#notices">Notices</a> for important information.
+</body></html>
