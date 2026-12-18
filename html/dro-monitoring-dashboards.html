@@ -19,6 +19,18 @@
     • <a href="#dashboard-3--transport-loss-and-recovery">Dashboard 3 — Transport Loss and Recovery</a><br />
     • <a href="#dashboard-4--queue-and-backpressure">Dashboard 4 — Queue and Backpressure</a><br />
     • <a href="#dashboard-5--proxy-source-and-receiver-inventory">Dashboard 5 — Proxy Source and Receiver Inventory</a><br />
+    • <a href="#dashboard-6--topic-resolution-wire-traffic">Dashboard 6 — Topic Resolution Wire Traffic</a><br />
+        • <a href="#why-this-matters">Why This Matters</a><br />
+        • <a href="#dro-topic-resolution-timing">DRO Topic-Resolution Timing</a><br />
+        • <a href="#setup">Setup</a><br />
+        • <a href="#metrics">Metrics</a><br />
+            • <a href="#tmr-topic-use-local-endpoint-rarr-app">TMR Topic-Use (Local Endpoint → App)</a><br />
+            • <a href="#dro-cross-portal-interest">DRO Cross-Portal Interest</a><br />
+            • <a href="#general-tr-packet-counts">General TR Packet Counts</a><br />
+        • <a href="#per-entry-identity">Per-Entry Identity</a><br />
+        • <a href="#alert-conditions">Alert Conditions</a><br />
+        • <a href="#correlation-with-other-dashboards">Correlation with Other Dashboards</a><br />
+        • <a href="#limitations">Limitations</a><br />
     • <a href="#gauge-vs-counter-reference">Gauge vs Counter Reference</a><br />
     • <a href="#additional-recommended-metrics">Additional Recommended Metrics</a><br />
         • <a href="#priority-1--high-impact">Priority 1 — High Impact</a><br />
@@ -30,7 +42,7 @@
 <h2>Introduction</h2>
 <p>It is
 <a href="https://ultramessaging.github.io/currdoc/doc/Gateway/html1/index.html#dromonitoring">important to the health and stability of a UM network to monitor the operation of DROs</a>.
-This article organizes the DRO daemon statistics into five dashboards
+This article organizes the DRO daemon statistics into six dashboards
 with concrete alerting guidance.</p>
 <p>The DRO publishes two categories of monitoring data:</p>
 <ul>
@@ -208,6 +220,114 @@ Always correlate with Dashboard 1 (topology) and Dashboard 3
 (transport health) before concluding.</p>
 <p>Establish baselines for your deployment, then alert on deviations
 (e.g., any count changing by more than 10% in a 5-minute window).</p>
+<p><a id="dashboard-6--topic-resolution-wire-traffic"></a></p>
+<h2>Dashboard 6 — Topic Resolution Wire Traffic</h2>
+<p>The dashboards above use the DRO's built-in protobuf stats.
+This dashboard adds <strong>wire-level topic resolution visibility</strong>
+using <a href="https://github.com/UltraMessaging/UMTools/tree/master/TRSNIFFER">TRsniffer</a>
+(V0.6+), an external sniffer that passively monitors LBMR multicast traffic
+and exposes metrics via the Prometheus
+<a href="https://github.com/prometheus/node_exporter#textfile-collector">textfile collector</a>.</p>
+<p>This fills a gap that protobuf stats do not cover:
+per-topic interest lifecycle, topic-use query volume, and
+DRO cross-portal interest management events.</p>
+<p><a id="why-this-matters"></a></p>
+<h3>Why This Matters</h3>
+<p>The DRO maintains topic interest across portals using two
+wire-level mechanisms:</p>
+<table><thead><tr><th>Mechanism</th><th>Wire Type</th><th>Direction</th><th>Purpose</th></tr></thead><tbody><tr><td><strong>TMR topic-use</strong></td><td><code>LBMR_HDR_TYPE_TOPIC_MGMT</code></td><td>Portal → local apps</td><td>&quot;Are you still using this topic?&quot; Sent when TQRs stop flowing.</td></tr><tr><td><strong>DRO Interest</strong></td><td><code>LBMR_TNWG_TYPE_INTEREST</code></td><td>Portal → portal</td><td>&quot;Domain N has interest in topic X.&quot; Refreshed periodically; cancelled when interest ends.</td></tr></tbody></table><p>TMR topic-use queries are <strong>suppressed</strong> while application TQRs are
+actively flowing — the DRO already knows receivers are alive.
+They appear only after TQRs stop <strong>and</strong> the DRO's internal
+suppression window elapses.
+This makes TMRs a signal of <strong>quiet or departed receivers</strong>, not
+steady-state traffic.
+In single-DRO topologies TMRs may not appear at all — the DRO's
+resolver can track local context state internally without wire probes.
+TMRs are most relevant in <strong>multi-DRO peer configurations</strong> where
+remote DROs cannot see local context state.</p>
+<p>DRO Interest records (<code>TNWG_INTEREST</code>) flow continuously while
+cross-domain interest exists.
+They are the <strong>primary observable signal</strong> for topic interest health:</p>
+<ul>
+<li><strong>Refreshes climbing</strong> = healthy, receiver domain is active.</li>
+<li><strong>Refreshes stop</strong> (hit count freezes) = receiver departed or became
+unreachable.  The DRO does not always send an explicit cancel —
+interest may simply age out when refreshes stop.</li>
+<li><strong>Cancel flag</strong> = explicit interest withdrawal (more common in
+multi-DRO peer topologies).</li>
+</ul>
+<p>Correlate with Dashboard 5 (proxy receiver count) to confirm
+departures.</p>
+<p><a id="dro-topic-resolution-timing"></a></p>
+<h3>DRO Topic-Resolution Timing</h3>
+<p>The <code>&lt;endpoint&gt;</code> configuration controls the timing chain that
+determines when TMRs and interest messages fire.
+Defaults are shown; tune them for your monitoring cadence.</p>
+<table><thead><tr><th>Element</th><th>Setting</th><th>Default</th><th>Controls</th></tr></thead><tbody><tr><td><code>&lt;topic-use-query&gt;</code></td><td><code>periodic-interval</code></td><td>300000 (5 min)</td><td>How often the DRO checks if receivers are still interested</td></tr><tr><td></td><td><code>timeout</code></td><td>3000 (3 s)</td><td>Retry interval between TUQ probes within one cycle</td></tr><tr><td></td><td><code>max</code></td><td>5</td><td>Maximum TUQ probes per cycle before giving up</td></tr><tr><td><code>&lt;remote-topic&gt;</code></td><td><code>timeout</code></td><td>300000 (5 min)</td><td>How long forwarded interest survives without confirmation</td></tr><tr><td></td><td><code>check-interval</code></td><td>90000 (90 s)</td><td>How often stale forwarded interest is checked</td></tr><tr><td><code>&lt;remote-topic-interest&gt;</code></td><td><code>min-interval</code></td><td>1000 (1 s)</td><td>Interest message rate (doubles to max-interval)</td></tr><tr><td></td><td><code>max-interval</code></td><td>60000 (1 min)</td><td>Ceiling for interest message interval</td></tr><tr><td><code>&lt;context-query&gt;</code></td><td><code>periodic-interval</code></td><td>(varies)</td><td>Context name discovery and liveness probing</td></tr><tr><td></td><td>timeout</td><td>900000 (15 min)</td><td>Context deleted if query goes unanswered</td></tr></tbody></table><p><strong>Suppression rule:</strong>
+Application TQRs suppress topic-use-query generation.
+As long as a receiver is sending TQRs for a topic, the DRO will
+not send TMR probes for that topic.
+TMRs only fire in the gap after TQRs stop and before the
+<code>remote-topic timeout</code> expires.</p>
+<p><a id="setup"></a></p>
+<h3>Setup</h3>
+<p>Build TRsniffer V0.6 (requires Linux; no UM libraries needed):</p>
+<pre><code>gcc -g -pthread -lm -o TRsniffer TRsniffer.c lbmotid.c TS_util.c
+</code></pre>
+<p>Run on a host that can receive the DRO's TR multicast traffic.
+Listen on each portal's TR multicast group:</p>
+<pre><code>./TRsniffer \
+  -m 224.9.10.11:12965 \
+  -m 224.9.10.12:12966 \
+  -s 10 \
+  -M /var/lib/node_exporter/textfile \
+  -f -l 0x83
+</code></pre>
+<table><thead><tr><th>Flag</th><th>Purpose</th></tr></thead><tbody><tr><td><code>-m &lt;group:port&gt;</code></td><td>TR multicast group to listen on (one per portal endpoint). Repeat for each portal's <code>resolver_multicast_address:port</code>.</td></tr><tr><td><code>-s &lt;sec&gt;</code></td><td>Stats dump and Prometheus file update interval. Match your Prometheus scrape interval.</td></tr><tr><td><code>-M &lt;dir&gt;</code></td><td>Write <code>trsniffer.prom</code> to this directory. Point <code>node_exporter --collector.textfile.directory</code> here.</td></tr><tr><td><code>-f</code></td><td>Suppress per-packet log lines (stats-only mode). Recommended for production.</td></tr><tr><td><code>-l 0x83</code></td><td>Log mask: <code>PRINT_STATS | PRINT_ERROR | PRINT_WARNING | PRINT_TMR</code>.</td></tr><tr><td><code>-C &lt;sec&gt;</code></td><td>Optional: clear accumulated per-topic lists every N seconds. Useful to detect topic churn.</td></tr></tbody></table><p><a id="metrics"></a></p>
+<h3>Metrics</h3>
+<p><a id="tmr-topic-use-local-endpoint-rarr-app"></a></p>
+<h4>TMR Topic-Use (Local Endpoint → App)</h4>
+<table><thead><tr><th>Metric</th><th>Type</th><th>What It Measures</th></tr></thead><tbody><tr><td><code>trsniffer_tmr_total</code></td><td>Counter</td><td>Total TMR packets observed (all types)</td></tr><tr><td><code>trsniffer_tmr_topic_use_total</code></td><td>Counter</td><td>TOPIC_USE queries: DRO asking &quot;are you still interested?&quot;</td></tr><tr><td><code>trsniffer_tmr_topic_use_response_total</code></td><td>Counter</td><td>TOPIC_USE responses: app confirming &quot;yes&quot;</td></tr><tr><td><code>trsniffer_tmr_leave_total</code></td><td>Counter</td><td>LEAVE_TOPIC queries: receiver unsubscribing</td></tr><tr><td><code>trsniffer_tmr_leave_response_total</code></td><td>Counter</td><td>LEAVE_TOPIC responses</td></tr><tr><td><code>trsniffer_tmr_use_topics</code></td><td>Gauge</td><td>Unique topic entries in the TOPIC_USE list</td></tr><tr><td><code>trsniffer_tmr_leave_topics</code></td><td>Gauge</td><td>Unique topic entries in the LEAVE list</td></tr></tbody></table><p><a id="dro-cross-portal-interest"></a></p>
+<h4>DRO Cross-Portal Interest</h4>
+<table><thead><tr><th>Metric</th><th>Type</th><th>What It Measures</th></tr></thead><tbody><tr><td><code>trsniffer_dro_interest_total</code></td><td>Counter</td><td>Total DRO interest records (adds + refreshes + cancels)</td></tr><tr><td><code>trsniffer_dro_interest_cancel_total</code></td><td>Counter</td><td>Interest cancellations (receiver left, topic no longer needed cross-domain)</td></tr><tr><td><code>trsniffer_dro_interest_refresh_total</code></td><td>Counter</td><td>Interest refreshes (periodic keep-alive of existing interest)</td></tr><tr><td><code>trsniffer_dro_interest_pattern_total</code></td><td>Counter</td><td>Wildcard pattern interest records</td></tr><tr><td><code>trsniffer_dro_interest_topics</code></td><td>Gauge</td><td>Unique topic entries under active DRO interest</td></tr></tbody></table><p><a id="general-tr-packet-counts"></a></p>
+<h4>General TR Packet Counts</h4>
+<table><thead><tr><th>Metric</th><th>Type</th><th>What It Measures</th></tr></thead><tbody><tr><td><code>trsniffer_lbmr_packets_total</code></td><td>Counter</td><td>Total LBMR packets on monitored groups</td></tr><tr><td><code>trsniffer_tir_total</code></td><td>Counter</td><td>Topic Information Records (source advertisements)</td></tr><tr><td><code>trsniffer_tqr_total</code></td><td>Counter</td><td>Topic Query Requests (receiver queries)</td></tr></tbody></table><p><a id="per-entry-identity"></a></p>
+<h3>Per-Entry Identity</h3>
+<p>Each TMR and DRO Interest stats entry includes identity fields
+for tracing back to the originating portal:</p>
+<pre><code>test/tmr/topic1: LBMR_TMR_TOPIC_USE ,from:10.1.2.3:48182,CtxID:0x2375c6975c5aef0b,domain:100
+</code></pre>
+<table><thead><tr><th>Field</th><th>Meaning</th></tr></thead><tbody><tr><td><code>from:IP:port</code></td><td>Source address of the LBMR packet</td></tr><tr><td><code>CtxID:0x...</code></td><td>8-byte context ID of the sender (from LBMR options)</td></tr><tr><td><code>domain:N</code></td><td>Domain ID of the sending portal (matches <code>&lt;domain-id&gt;</code> in DRO config)</td></tr><tr><td><code>DRO_V</code> / <code>App_V</code></td><td>Whether the sender is a DRO portal or an application</td></tr></tbody></table><p>The domain ID maps to the portal name in the DRO configuration
+(e.g., domain 100 = &quot;London-Prod&quot;).</p>
+<p><a id="alert-conditions"></a></p>
+<h3>Alert Conditions</h3>
+<p><strong>DRO Interest (primary — always observable):</strong></p>
+<table><thead><tr><th>Condition</th><th>PromQL Example</th><th>Meaning</th></tr></thead><tbody><tr><td>Interest refresh rate dropping</td><td><code>rate(trsniffer_dro_interest_total[5m])</code> dropping toward 0</td><td>Receivers departing — the DRO stopped refreshing interest for one or more topics. This is the strongest departure signal.</td></tr><tr><td>Interest cancellations</td><td><code>rate(trsniffer_dro_interest_cancel_total[5m]) &gt; 0</code></td><td>Explicit cross-domain interest withdrawal (multi-DRO peer topologies). Correlate with Dashboard 5 proxy receiver count.</td></tr><tr><td>Topic count drop</td><td><code>delta(trsniffer_dro_interest_topics[10m]) &lt; -5</code></td><td>Multiple topics lost interest in a short window — possible app restart or connectivity event.</td></tr></tbody></table><p><strong>TMR (secondary — may be infrequent):</strong></p>
+<table><thead><tr><th>Condition</th><th>PromQL Example</th><th>Meaning</th></tr></thead><tbody><tr><td>TMR queries appearing</td><td><code>rate(trsniffer_tmr_topic_use_total[5m]) &gt; 0</code></td><td>DRO is probing stale interest. Signals TQRs stopped and the DRO is verifying receivers are still alive.</td></tr><tr><td>TMR queries without responses</td><td><code>rate(trsniffer_tmr_topic_use_total[5m]) &gt; rate(trsniffer_tmr_topic_use_response_total[5m])</code></td><td>Receivers are not answering probes — likely exited without sending LEAVE.</td></tr><tr><td>LEAVE storm</td><td><code>rate(trsniffer_tmr_leave_total[1m]) &gt; 10</code></td><td>Many receivers unsubscribing rapidly — app shutdown or mass disconnect.</td></tr></tbody></table><p><a id="correlation-with-other-dashboards"></a></p>
+<h3>Correlation with Other Dashboards</h3>
+<table><thead><tr><th>Signal</th><th>Cross-reference</th></tr></thead><tbody><tr><td>TMR queries appearing + proxy receiver count stable (Dashboard 5)</td><td>Receivers alive but stopped sending TQRs. Normal after <code>resolver_query_max_duration</code>.</td></tr><tr><td>DRO Interest cancels + proxy receiver drop (Dashboard 5)</td><td>Genuine receiver departure. Check topology (Dashboard 1) for peer link issues.</td></tr><tr><td>TMR queries + no responses + <code>unrecoveredTmo</code> rising (Dashboard 3)</td><td>Receiver may be unreachable due to transport-level loss.</td></tr><tr><td>DRO Interest topics rising + <code>dataBytesEnqueued</code> rising (Dashboard 4)</td><td>New interest driving more cross-domain forwarding than the queue can absorb.</td></tr></tbody></table><p><a id="limitations"></a></p>
+<h3>Limitations</h3>
+<ul>
+<li>TRsniffer is a <strong>passive wire sniffer</strong>, not part of the DRO.
+It must run on a host that can receive the portal's TR multicast traffic.</li>
+<li>It cannot see <strong>unicast TR</strong> (lbmrd-based resolution) or encrypted TR
+without additional configuration.</li>
+<li>TMRs are <strong>infrequent by design</strong> — the DRO suppresses them when TQRs
+are active, and in single-DRO topologies the resolver may track
+state internally without sending wire probes.
+Absence of TMRs does not indicate a problem.
+In multi-DRO peer deployments, TMRs are more likely to appear as
+peer DROs cannot observe each other's local context state.</li>
+<li>DRO Interest records may use <strong>silent timeout</strong> (refreshes stop)
+rather than explicit cancel flags, depending on the DRO topology.
+Monitor the refresh rate, not just the cancel counter.</li>
+<li>Per-topic Prometheus labels are not currently exported (the per-topic
+breakdown is in the stats dump and log output, not in the <code>.prom</code> file).
+For per-topic alerting, parse the TRsniffer log or stats dump.</li>
+<li>TRsniffer V0.6 also fixes a <strong>pre-existing V0.5 bug</strong> where TMR topic
+names were truncated by 12 characters due to struct-pointer arithmetic
+in the TMR decode path.</li>
+</ul>
 <p><a id="gauge-vs-counter-reference"></a></p>
 <h2>Gauge vs Counter Reference</h2>
 <p>When building queries, the distinction between counters and gauges
